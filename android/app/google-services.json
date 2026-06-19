@@ -1,0 +1,54 @@
+{
+  "project_info": {
+    "project_number": "783956581906",
+    "project_id": "didimap-0605",
+    "storage_bucket": "didimap-0605.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:783956581906:android:a571fe22f43e0c37f842cb",
+        "android_client_info": {
+          "package_name": "com.example.didi_map"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "783956581906-o4j9l1mtsibuscrjob7rtdir5e6ub29g.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.example.didi_map",
+            "certificate_hash": "507d289210d3bed72d3a166b39d77087e347e619"
+          }
+        },
+        {
+          "client_id": "783956581906-igsmu8at0427au8qqobqckei15l6h6o0.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAJ8zuEsayVHpiSC3fX-VcXZI924i4qIAM"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "783956581906-igsmu8at0427au8qqobqckei15l6h6o0.apps.googleusercontent.com",
+              "client_type": 3
+            },
+            {
+              "client_id": "783956581906-1tf91a644fvkff1l23pso1j5pd6sdi2r.apps.googleusercontent.com",
+              "client_type": 2,
+              "ios_info": {
+                "bundle_id": "com.example.didiMap"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

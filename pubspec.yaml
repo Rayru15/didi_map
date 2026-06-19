@@ -34,14 +34,18 @@ dependencies:
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
-  google_maps_flutter: ^2.17.1
-  geolocator: ^14.0.3
+  google_maps_flutter: ^2.5.3
+  geolocator: ^11.0.0
   widget_to_marker: ^1.0.6
+  shared_preferences: ^2.2.2
+  cloud_firestore: ^4.16.0
+  firebase_core: ^2.29.0
+  firebase_auth: ^4.18.0
+  google_sign_in: ^6.2.1
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-
   # The "flutter_lints" package below contains a set of recommended lints to
   # encourage good coding practices. The lint set provided by the package is
   # activated in the `analysis_options.yaml` file located at the root of your
