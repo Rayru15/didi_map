@@ -14,7 +14,7 @@ class MapScreen extends StatefulWidget {
   State<MapScreen> createState() => _MapScreenState();
 }
 
-class _MapScreenState extends State<MapScreen> {
+class _MapScreenState extends State<MapScreen> with WidgetsBindingObserver {
   GoogleMapController? mapController;
   final Set<Marker> _markers = {};
   final Set<Polyline> _polylines = {};
@@ -23,6 +23,7 @@ class _MapScreenState extends State<MapScreen> {
   final List<LatLng> _routePoints = [];
   bool _isPermissionGranted = false;
   StreamSubscription<Position>? _positionStream;
+  StreamSubscription<QuerySnapshot>? _friendsStreamSubscription;
 
   LatLng? _fakePosition;
 
@@ -34,18 +35,76 @@ class _MapScreenState extends State<MapScreen> {
     zoom: 15.0,
   );
 
-  final LatLng _friendPosition = const LatLng(37.5675, 126.9790);
+  DateTime? _lastTapTime;
+  String? _lastTappedId;
+
+  DateTime _myLastMoveTime = DateTime.now();
+  double _myCurrentSpeed = 0.0;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _checkPermission();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _positionStream?.cancel();
+    _friendsStreamSubscription?.cancel();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.paused) {
+      _updateOnlineStatus(false);
+    } else if (state == AppLifecycleState.resumed) {
+      _updateOnlineStatus(true);
+    }
+  }
+
+  Future<void> _updateOnlineStatus(bool isOnline) async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+    try {
+      await FirebaseFirestore.instanceFor(
+        app: Firebase.app(),
+        databaseId: 'didimap-db',
+      ).collection('users').doc(user.uid).update({
+        'isOnline': isOnline,
+        'speed': isOnline ? _myCurrentSpeed : 0.0,
+        'lastSeen': FieldValue.serverTimestamp(),
+      });
+    } catch (e) {
+      print("온라인 상태 업데이트 실패: $e");
+    }
+  }
+
+  // 💡 [새로 추가] 비동기 네트워크 프로필 이미지를 마커 굽기 전에 완벽히 다운로드 대기 시키는 마법의 함수!
+  Future<void> _preloadNetworkImage(String url) async {
+    try {
+      final ImageStream stream = NetworkImage(
+        url,
+      ).resolve(ImageConfiguration.empty);
+      final Completer<void> completer = Completer<void>();
+      late ImageStreamListener listener;
+      listener = ImageStreamListener(
+        (ImageInfo info, bool synchronousCall) {
+          if (!completer.isCompleted) completer.complete();
+        },
+        onError: (dynamic exception, StackTrace? stackTrace) {
+          if (!completer.isCompleted) completer.complete();
+        },
+      );
+      stream.addListener(listener);
+      await completer.future;
+      stream.removeListener(listener);
+    } catch (e) {
+      print("이미지 캐싱 실패: $e");
+    }
   }
 
   Future<void> _checkPermission() async {
@@ -63,6 +122,7 @@ class _MapScreenState extends State<MapScreen> {
       await _updateMyMarker(pos);
       _goToMyLocation();
       _startTracking();
+      _startListeningToFriends();
     }
   }
 
@@ -71,21 +131,42 @@ class _MapScreenState extends State<MapScreen> {
     if (user == null) return;
     try {
       await FirebaseFirestore.instanceFor(
-            app: Firebase.app(),
-            databaseId: 'didimap-db',
-          )
-          .collection('users')
-          .doc(user.uid) // 💡 'user_didi' 대신 진짜 내 고유 uid 방에 저장합니다!
-          .set({
-            'name': user.displayName, // 내 구글 이름도 같이 저장해주면 좋습니다.
-            'routePoints': _routePoints
-                .map((p) => {'lat': p.latitude, 'lng': p.longitude})
-                .toList(),
-            'lastUpdated': FieldValue.serverTimestamp(),
-          }, SetOptions(merge: true));
-      print("파이어베이스 저장 성공 완료! 🎉");
+        app: Firebase.app(),
+        databaseId: 'didimap-db',
+      ).collection('users').doc(user.uid).set({
+        'name': user.displayName,
+        'routePoints': _routePoints
+            .map((p) => {'lat': p.latitude, 'lng': p.longitude})
+            .toList(),
+        'lastUpdated': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
     } catch (e) {
       print("파이어베이스 저장 실패: $e");
+    }
+  }
+
+  Future<void> _uploadCurrentLocationToFirebase(
+    LatLng currentLatLng,
+    double speed,
+  ) async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+    _myCurrentSpeed = speed;
+    try {
+      await FirebaseFirestore.instanceFor(
+        app: Firebase.app(),
+        databaseId: 'didimap-db',
+      ).collection('users').doc(user.uid).set({
+        'currentLat': currentLatLng.latitude,
+        'currentLng': currentLatLng.longitude,
+        'isOnline': true,
+        'speed': speed,
+        'name': user.displayName ?? '탐험가',
+        'photoUrl': user.photoURL,
+        'lastSeen': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+    } catch (e) {
+      print("실시간 위치 업로드 실패: $e");
     }
   }
 
@@ -178,65 +259,95 @@ class _MapScreenState extends State<MapScreen> {
         ).listen((Position position) {
           if (_fakePosition != null) return;
           final newLatLng = LatLng(position.latitude, position.longitude);
+
+          double speedKmH = position.speed * 3.6;
+          if (speedKmH < 0.5) speedKmH = 0.0;
+
           _addVisitedPoint(newLatLng);
           _updateMyMarker(position);
+          _uploadCurrentLocationToFirebase(newLatLng, speedKmH);
           mapController?.animateCamera(CameraUpdate.newLatLng(newLatLng));
         });
   }
 
   Future<void> _updateMyMarker(Position position) async {
+    _myLastMoveTime = DateTime.now();
     final user = FirebaseAuth.instance.currentUser;
     final newLatLng = LatLng(position.latitude, position.longitude);
     double avatarSize = 60.0;
 
+    double speedKmH = position.speed * 3.6;
+    if (speedKmH < 0.5) speedKmH = 0.0;
+
+    // 💡 프사 주소가 있으면 강제로 완벽 다운로드 대기시킵니다!
+    if (user?.photoURL != null) {
+      await _preloadNetworkImage(user!.photoURL!);
+    }
+
     final markerIcon = await MarkerHelper.getMarkerFromWidget(
-      Container(
-        width: avatarSize + 40,
-        height: avatarSize + 40,
-        color: Colors.transparent,
-        alignment: Alignment.center,
-        child: Container(
-          width: avatarSize + 6,
-          height: avatarSize + 6,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            boxShadow: [
-              // 💛 내 아바타는 은은한 네온 노란색 아우라로 변경!
-              BoxShadow(
-                color: Colors.yellowAccent[400]!.withValues(alpha: 0.8),
-                blurRadius: 14,
-                spreadRadius: 3,
-              ),
-            ],
-          ),
-          child: Center(
-            child: Container(
-              width: avatarSize,
-              height: avatarSize,
+      Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // 💡 [수정] 이동 중(시속 1km/h 초과)일 때만 머리 위에 시속 배지가 뜹니다!
+          if (speedKmH > 1.0) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
               decoration: BoxDecoration(
-                color: user?.photoURL != null
-                    ? Colors.transparent
-                    : Colors.blue,
-                shape: user?.photoURL != null
-                    ? BoxShape.rectangle
-                    : BoxShape.circle,
-                image: user?.photoURL != null
-                    ? DecorationImage(
-                        image: NetworkImage(user!.photoURL!),
-                        fit: BoxFit.contain,
-                      )
-                    : null,
+                color: Colors.orangeAccent,
+                borderRadius: BorderRadius.circular(8),
               ),
-              child: user?.photoURL == null
-                  ? Icon(
-                      Icons.person,
-                      color: Colors.white,
-                      size: avatarSize * 0.6,
-                    )
-                  : null,
+              child: Text(
+                '${speedKmH.toStringAsFixed(0)}km/h',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 10,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            const SizedBox(height: 4),
+          ],
+          // 프로필 아바타 본체 (하단 검정 이름표는 싹 제거되었습니다!)
+          Container(
+            width: avatarSize + 40,
+            height: avatarSize + 40,
+            color: Colors.transparent,
+            alignment: Alignment.center,
+            child: Container(
+              width: avatarSize + 6,
+              height: avatarSize + 6,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.yellowAccent[400]!.withValues(alpha: 0.8),
+                    blurRadius: 14,
+                    spreadRadius: 3,
+                  ),
+                ],
+              ),
+              child: Center(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(avatarSize / 2),
+                  child: Container(
+                    width: avatarSize,
+                    height: avatarSize,
+                    color: user?.photoURL != null
+                        ? Colors.transparent
+                        : Colors.blue,
+                    child: user?.photoURL != null
+                        ? Image.network(user!.photoURL!, fit: BoxFit.cover)
+                        : Icon(
+                            Icons.person,
+                            color: Colors.white,
+                            size: avatarSize * 0.6,
+                          ),
+                  ),
+                ),
+              ),
             ),
           ),
-        ),
+        ],
       ),
     );
 
@@ -248,63 +359,90 @@ class _MapScreenState extends State<MapScreen> {
           position: newLatLng,
           icon: markerIcon,
           zIndexInt: 10,
+          infoWindow: const InfoWindow(title: ''),
+          onTap: () => _handleMarkerTap(
+            'my_avatar',
+            newLatLng,
+            _myLastMoveTime,
+            user?.displayName ?? '나',
+          ),
         ),
       );
     });
   }
 
-  void _updateMyMarkerFake(LatLng fakeLatLng) async {
+  void _updateMyMarkerFake(LatLng fakeLatLng, double fakeSpeed) async {
+    _myLastMoveTime = DateTime.now();
     final user = FirebaseAuth.instance.currentUser;
     double avatarSize = 60.0;
 
+    if (user?.photoURL != null) {
+      await _preloadNetworkImage(user!.photoURL!);
+    }
+
     final markerIcon = await MarkerHelper.getMarkerFromWidget(
-      Container(
-        width: avatarSize + 40,
-        height: avatarSize + 40,
-        color: Colors.transparent,
-        alignment: Alignment.center,
-        child: Container(
-          width: avatarSize + 6,
-          height: avatarSize + 6,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            boxShadow: [
-              // 💛 조이스틱용도 똑같이 노란색 아우라로 변경!
-              BoxShadow(
-                color: Colors.yellowAccent[400]!.withValues(alpha: 0.8),
-                blurRadius: 14,
-                spreadRadius: 3,
-              ),
-            ],
-          ),
-          child: Center(
-            child: Container(
-              width: avatarSize,
-              height: avatarSize,
+      Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // 💡 조이스틱 이동 시에도 머리 위에만 시속이 노출됩니다!
+          if (fakeSpeed > 1.0) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
               decoration: BoxDecoration(
-                color: user?.photoURL != null
-                    ? Colors.transparent
-                    : Colors.blue,
-                shape: user?.photoURL != null
-                    ? BoxShape.rectangle
-                    : BoxShape.circle,
-                image: user?.photoURL != null
-                    ? DecorationImage(
-                        image: NetworkImage(user!.photoURL!),
-                        fit: BoxFit.contain,
-                      )
-                    : null,
+                color: Colors.orangeAccent,
+                borderRadius: BorderRadius.circular(8),
               ),
-              child: user?.photoURL == null
-                  ? Icon(
-                      Icons.person,
-                      color: Colors.white,
-                      size: avatarSize * 0.6,
-                    )
-                  : null,
+              child: Text(
+                '${fakeSpeed.toStringAsFixed(0)}km/h',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 10,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            const SizedBox(height: 4),
+          ],
+          Container(
+            width: avatarSize + 40,
+            height: avatarSize + 40,
+            color: Colors.transparent,
+            alignment: Alignment.center,
+            child: Container(
+              width: avatarSize + 6,
+              height: avatarSize + 6,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.yellowAccent[400]!.withValues(alpha: 0.8),
+                    blurRadius: 14,
+                    spreadRadius: 3,
+                  ),
+                ],
+              ),
+              child: Center(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(avatarSize / 2),
+                  child: Container(
+                    width: avatarSize,
+                    height: avatarSize,
+                    color: user?.photoURL != null
+                        ? Colors.transparent
+                        : Colors.blue,
+                    child: user?.photoURL != null
+                        ? Image.network(user!.photoURL!, fit: BoxFit.cover)
+                        : Icon(
+                            Icons.person,
+                            color: Colors.white,
+                            size: avatarSize * 0.6,
+                          ),
+                  ),
+                ),
+              ),
             ),
           ),
-        ),
+        ],
       ),
     );
 
@@ -316,63 +454,163 @@ class _MapScreenState extends State<MapScreen> {
           position: fakeLatLng,
           icon: markerIcon,
           zIndexInt: 10,
+          infoWindow: const InfoWindow(title: ''),
+          onTap: () => _handleMarkerTap(
+            'my_avatar',
+            fakeLatLng,
+            _myLastMoveTime,
+            user?.displayName ?? '나',
+          ),
         ),
       );
     });
   }
 
-  // 💡 괄호 안에 {required bool isOnline} 을 추가해서 접속 상태를 주입받습니다!
-  Future<void> _addFriendMarker({required bool isOnline}) async {
-    double friendSize = 44.0;
+  Future<void> _updateFriendMarker({
+    required String friendUid,
+    required LatLng position,
+    required String name,
+    required String? photoUrl,
+    required bool isOnline,
+    required double speed,
+    required DateTime lastSeenTime,
+  }) async {
+    double friendSize = 52.0;
+
+    // 💡 친구 프사도 마커 굽기 전에 완벽 선행 로딩!
+    if (photoUrl != null) {
+      await _preloadNetworkImage(photoUrl);
+    }
 
     final friendIcon = await MarkerHelper.getMarkerFromWidget(
-      Container(
-        width: friendSize + 40,
-        height: friendSize + 40,
-        color: Colors.transparent,
-        alignment: Alignment.center,
-        child: Container(
-          width: friendSize + 6,
-          height: friendSize + 6,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            // 💡 [핵심] isOnline이 true일 때만 초록색 야광 그림자를 켜고, false면 그림자를 없앱니다!
-            boxShadow: isOnline
-                ? [
-                    BoxShadow(
-                      color: Colors.greenAccent[400]!.withValues(alpha: 0.8),
-                      blurRadius: 14,
-                      spreadRadius: 3,
-                    ),
-                  ]
-                : [], // false 일때는 빈 리스트 전달 (그림자 꺼짐)
-          ),
-          child: Center(
-            child: Container(
-              width: friendSize,
-              height: friendSize,
+      Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // 💡 친구가 이동 중일 때만 머리 위에 시속 표기!
+          if (isOnline && speed > 1.0) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
               decoration: BoxDecoration(
-                color: Colors.pinkAccent, // 친구 기본 컬러
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.white, width: 2),
+                color: Colors.greenAccent[700],
+                borderRadius: BorderRadius.circular(8),
               ),
-              child: const Icon(Icons.face, color: Colors.white, size: 26),
+              child: Text(
+                '${speed.toStringAsFixed(0)}km/h',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 10,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            const SizedBox(height: 4),
+          ],
+          // 친구 아바타 본체
+          Container(
+            width: friendSize + 40,
+            height: friendSize + 40,
+            color: Colors.transparent,
+            alignment: Alignment.center,
+            child: Container(
+              width: friendSize + 6,
+              height: friendSize + 6,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                boxShadow: isOnline
+                    ? [
+                        BoxShadow(
+                          color: Colors.greenAccent[400]!.withValues(
+                            alpha: 0.8,
+                          ),
+                          blurRadius: 14,
+                          spreadRadius: 3,
+                        ),
+                      ]
+                    : [],
+              ),
+              child: Center(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(friendSize / 2),
+                  child: Container(
+                    width: friendSize,
+                    height: friendSize,
+                    color: photoUrl != null
+                        ? Colors.transparent
+                        : Colors.pinkAccent,
+                    child: photoUrl != null
+                        ? Image.network(photoUrl, fit: BoxFit.cover)
+                        : const Icon(Icons.face, color: Colors.white, size: 26),
+                  ),
+                ),
+              ),
             ),
           ),
-        ),
+        ],
       ),
     );
 
     setState(() {
+      _markers.removeWhere((m) => m.markerId.value == friendUid);
       _markers.add(
         Marker(
-          markerId: const MarkerId('friend_1'),
-          position: _friendPosition,
+          markerId: MarkerId(friendUid),
+          position: position,
           icon: friendIcon,
-          zIndexInt: 10,
+          zIndexInt: 9,
+          infoWindow: const InfoWindow(title: ''),
+          onTap: () =>
+              _handleMarkerTap(friendUid, position, lastSeenTime, name),
         ),
       );
     });
+  }
+
+  void _startListeningToFriends() {
+    final currentUser = FirebaseAuth.instance.currentUser;
+    if (currentUser == null) return;
+
+    _friendsStreamSubscription?.cancel();
+
+    _friendsStreamSubscription =
+        FirebaseFirestore.instanceFor(
+          app: Firebase.app(),
+          databaseId: 'didimap-db',
+        ).collection('users').snapshots().listen((
+          QuerySnapshot snapshot,
+        ) async {
+          for (var doc in snapshot.docs) {
+            if (doc.id == currentUser.uid) continue;
+
+            final data = doc.data() as Map<String, dynamic>;
+            if (data['currentLat'] == null || data['currentLng'] == null)
+              continue;
+
+            final friendLatLng = LatLng(data['currentLat'], data['currentLng']);
+            final friendName = data['name'] ?? '깐부';
+            final friendPhotoUrl = data['photoUrl'];
+            final friendIsOnline = data['isOnline'] ?? false;
+
+            double friendSpeed = 0.0;
+            if (data['speed'] != null) {
+              friendSpeed = (data['speed'] as num).toDouble();
+            }
+
+            DateTime friendLastSeen = DateTime.now();
+            if (data['lastSeen'] != null) {
+              friendLastSeen = (data['lastSeen'] as Timestamp).toDate();
+            }
+
+            await _updateFriendMarker(
+              friendUid: doc.id,
+              position: friendLatLng,
+              name: friendName,
+              photoUrl: friendPhotoUrl,
+              isOnline: friendIsOnline,
+              speed: friendSpeed,
+              lastSeenTime: friendLastSeen,
+            );
+          }
+        });
   }
 
   Future<void> _goToMyLocation() async {
@@ -401,11 +639,74 @@ class _MapScreenState extends State<MapScreen> {
       _fakePosition!.longitude + lngDelta,
     );
     _addVisitedPoint(_fakePosition!);
-    _updateMyMarkerFake(_fakePosition!);
+
+    double fakeSpeed = 18.0;
+    _updateMyMarkerFake(_fakePosition!, fakeSpeed);
     mapController?.animateCamera(CameraUpdate.newLatLng(_fakePosition!));
+
+    _uploadCurrentLocationToFirebase(_fakePosition!, fakeSpeed);
   }
 
-  // 1번: 내 퍼센트 화면 (바텀 시트)
+  // 💡 [수정] 이제 터치했을 때 말풍선에 [이름]과 [몇분째 머무는 중]이 아래위로 이쁘게 표기됩니다!
+  void _handleMarkerTap(
+    String markerId,
+    LatLng position,
+    DateTime lastMoveTime,
+    String name,
+  ) {
+    final now = DateTime.now();
+
+    bool isDoubleTap = false;
+    if (_lastTappedId == markerId &&
+        _lastTapTime != null &&
+        now.difference(_lastTapTime!).inMilliseconds < 500) {
+      isDoubleTap = true;
+    }
+
+    final stayDuration = now.difference(lastMoveTime);
+    final hours = stayDuration.inHours;
+    final minutes = stayDuration.inMinutes % 60;
+
+    String stayText = '';
+    if (hours > 0) {
+      stayText = '$hours시간 $minutes분째 머무는 중';
+    } else if (minutes > 0) {
+      stayText = '$minutes분째 머무는 중';
+    } else {
+      stayText = '방금 막 도착함';
+    }
+
+    setState(() {
+      Marker? targetMarker;
+      try {
+        targetMarker = _markers.firstWhere((m) => m.markerId.value == markerId);
+      } catch (e) {}
+
+      if (targetMarker != null) {
+        _markers.remove(targetMarker);
+        _markers.add(
+          targetMarker.copyWith(
+            // 💡 말풍선 타이틀에 '이름', 스니펫(아랫줄)에 '머문 시간'을 주입하여 터치 시에만 노출시킵니다!
+            infoWindowParam: InfoWindow(title: name, snippet: stayText),
+          ),
+        );
+      }
+    });
+
+    Future.delayed(const Duration(milliseconds: 100), () {
+      mapController?.showMarkerInfoWindow(MarkerId(markerId));
+    });
+
+    if (isDoubleTap) {
+      mapController?.animateCamera(CameraUpdate.newLatLngZoom(position, 18.0));
+    } else {
+      mapController?.animateCamera(CameraUpdate.newLatLng(position));
+    }
+
+    _lastTappedId = markerId;
+    _lastTapTime = now;
+  }
+
   void _showMyPercentScreen() {
     showModalBottomSheet(
       context: context,
@@ -439,7 +740,6 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
-  // 2번: 친구 창 (바텀 시트)
   void _showFriendScreen() {
     showModalBottomSheet(
       context: context,
@@ -458,27 +758,14 @@ class _MapScreenState extends State<MapScreen> {
               style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 20),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const CircleAvatar(
-                backgroundColor: Colors.pinkAccent,
-                radius: 24,
-                child: Icon(Icons.face, color: Colors.white),
-              ),
-              title: const Text(
-                '핑핑이',
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
-              ),
-              subtitle: const Text('방금 전 접속함'),
-              trailing: IconButton(
-                icon: const Icon(Icons.my_location, color: Colors.blue),
-                onPressed: () {
-                  Navigator.pop(context);
-                  mapController?.animateCamera(
-                    CameraUpdate.newLatLngZoom(_friendPosition, 16.0),
-                  );
-                },
-              ),
+            Text(
+              '현재 지도에 연동된 친구 수: ${_markers.length - 1}명',
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w500),
+            ),
+            const SizedBox(height: 10),
+            const Text(
+              '내 폰 2대로 실시간 연동 테스트 중! 📡',
+              style: TextStyle(color: Colors.grey),
             ),
             const SizedBox(height: 20),
           ],
@@ -487,7 +774,6 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
-  // 3번: 내 정보 창 (바텀 시트)
   void _showMyProfileScreen() {
     final user = FirebaseAuth.instance.currentUser;
     showModalBottomSheet(
@@ -509,7 +795,6 @@ class _MapScreenState extends State<MapScreen> {
             const SizedBox(height: 24),
             Row(
               children: [
-                // 💡 내 구글 프로필 사진 띄우기 (없으면 기본 아이콘)
                 CircleAvatar(
                   radius: 36,
                   backgroundImage: user?.photoURL != null
@@ -523,7 +808,6 @@ class _MapScreenState extends State<MapScreen> {
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // 💡 내 구글 이름 띄우기
                     Text(
                       user?.displayName ?? '탐험가디디',
                       style: const TextStyle(
@@ -554,11 +838,9 @@ class _MapScreenState extends State<MapScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // 💡 Scaffold에서 appBar를 아예 지워버렸습니다!
     return Scaffold(
       body: Stack(
         children: [
-          // 🗺️ 1. 전체 화면을 꽉 채우는 지도
           GoogleMap(
             cloudMapId: '7a6cfd5ddc639ecf74c14807',
             markers: _markers,
@@ -571,11 +853,9 @@ class _MapScreenState extends State<MapScreen> {
             onMapCreated: (GoogleMapController controller) {
               mapController = controller;
               _goToMyLocation();
-              _addFriendMarker(isOnline: true);
             },
           ),
 
-          // 🕹️ 방구석 테스트용 조이스틱 (안전하게 노치 아래로 내림)
           SafeArea(
             child: Align(
               alignment: Alignment.topLeft,
@@ -628,9 +908,8 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ),
 
-          // 📍 우측 하단: 내 위치 버튼 (하단 바 바로 위에 떠 있도록 배치)
           Positioned(
-            bottom: 110, // 하단 바 위쪽으로 거리 띄움
+            bottom: 110,
             right: 24,
             child: FloatingActionButton(
               heroTag: 'my_location_btn',
@@ -640,15 +919,14 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ),
 
-          // 📱 하단 둥둥 떠있는(Floating) 3단 네비게이션 바
           Positioned(
-            bottom: 30, // 화면 맨 아래에서 30만큼 띄움
+            bottom: 30,
             left: 24,
             right: 24,
             child: Container(
               height: 64,
               decoration: BoxDecoration(
-                color: Colors.black87, // 젠리 느낌의 다크한 바톤
+                color: Colors.black87,
                 borderRadius: BorderRadius.circular(32),
                 boxShadow: const [
                   BoxShadow(
@@ -661,7 +939,6 @@ class _MapScreenState extends State<MapScreen> {
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: [
-                  // 1번 버튼: 내 퍼센트
                   IconButton(
                     icon: const Icon(
                       Icons.pie_chart_rounded,
@@ -669,10 +946,7 @@ class _MapScreenState extends State<MapScreen> {
                     ),
                     onPressed: _showMyPercentScreen,
                   ),
-                  // 구분선
                   Container(width: 1, height: 24, color: Colors.white24),
-
-                  // 2번 버튼: 친구 목록
                   IconButton(
                     icon: const Icon(
                       Icons.people_alt_rounded,
@@ -680,10 +954,7 @@ class _MapScreenState extends State<MapScreen> {
                     ),
                     onPressed: _showFriendScreen,
                   ),
-                  // 구분선
                   Container(width: 1, height: 24, color: Colors.white24),
-
-                  // 3번 버튼: 내 정보
                   IconButton(
                     icon: const Icon(Icons.person_rounded, color: Colors.white),
                     onPressed: _showMyProfileScreen,
